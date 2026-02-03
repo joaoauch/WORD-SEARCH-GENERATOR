@@ -1,0 +1,404 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getFirestore, collection, doc, onSnapshot, query, addDoc, deleteDoc, serverTimestamp 
+} from 'firebase/firestore';
+import { 
+  getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken 
+} from 'firebase/auth';
+import { 
+  Plus, Search, Settings, Play, History, CheckCircle, Trash2, X,
+  Wand2, Clock, RotateCcw, Layout, Type, ArrowRight, Puzzle,
+  Eye, ChevronDown, ChevronUp, AlertTriangle, Download, Skull
+} from 'lucide-react';
+
+// --- Firebase Initialization ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'word-search-gen-default';
+const apiKey = ""; 
+
+// --- Constants & Logic ---
+const DIRECTIONS = {
+  EASY: [[0, 1], [1, 0]],
+  NORMAL: [[0, 1], [1, 0], [1, 1], [-1, 1]],
+  HARD: [[0, 1], [1, 0], [1, 1], [-1, 1], [0, -1], [-1, 0], [-1, -1], [1, -1]], // All 8 dirs (inc backwards/diagonals)
+};
+
+const WORD_COLORS = [
+  '#22c55e', '#3b82f6', '#f59e0b', '#ef4444', '#a855f7', 
+  '#ec4899', '#06b6d4', '#f97316', '#8b5cf6', '#10b981'
+];
+
+const THEMES = {
+  playful: { bg: 'bg-purple-50', primary: 'bg-purple-600', text: 'text-purple-900', cell: 'bg-white border-purple-200 text-purple-800 rounded-lg', sidebar: 'bg-white shadow-xl rounded-2xl border border-purple-100' },
+  minimal: { bg: 'bg-zinc-50', primary: 'bg-zinc-900', text: 'text-zinc-900', cell: 'bg-transparent border-zinc-200 text-zinc-800 rounded-none', sidebar: 'bg-white border-l border-zinc-200' },
+  classic: { bg: 'bg-gray-100', primary: 'bg-blue-800', text: 'text-gray-900', cell: 'bg-white border-gray-400 text-black font-serif font-bold', sidebar: 'bg-gray-50 border-r border-gray-300' }
+};
+
+const generateGeminiWords = async (topic) => {
+  try {
+    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: `Generate 12 uppercase words for a word search about: ${topic}. Max 10 chars each.` }] }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: { type: "OBJECT", properties: { words: { type: "ARRAY", items: { type: "STRING" } } } }
+        }
+      })
+    });
+    const result = await response.json();
+    return JSON.parse(result.candidates[0].content.parts[0].text).words.map(w => w.toUpperCase());
+  } catch (e) { return []; }
+};
+
+const placeWords = (words, size, difficulty) => {
+  let grid = Array(size).fill(null).map(() => Array(size).fill(''));
+  const placements = [];
+  
+  const shuffle = (arr) => [...arr].sort(() => Math.random() - 0.5);
+
+  const canPlaceLinear = (word, row, col, dr, dc) => {
+    for (let i = 0; i < word.length; i++) {
+      const r = row + i * dr, c = col + i * dc;
+      if (r < 0 || r >= size || c < 0 || c >= size) return false;
+      if (grid[r][c] !== '' && grid[r][c] !== word[i]) return false;
+    }
+    return true;
+  };
+
+  const placeSnake = (word, row, col, visited = new Set()) => {
+    if (word.length === 0) return [];
+    const key = `${row},${col}`;
+    if (row < 0 || row >= size || col < 0 || col >= size || visited.has(key)) return null;
+    if (grid[row][col] !== '' && grid[row][col] !== word[0]) return null;
+    
+    const original = grid[row][col];
+    grid[row][col] = word[0];
+    visited.add(key);
+    
+    if (word.length === 1) return [[row, col]];
+    
+    // In Legendary, snake can go in all 8 directions
+    const dirs = shuffle([[0, 1], [1, 0], [0, -1], [-1, 0], [1, 1], [-1, -1], [1, -1], [-1, 1]]);
+    for (const [dr, dc] of dirs) {
+      const res = placeSnake(word.slice(1), row + dr, col + dc, visited);
+      if (res) return [[row, col], ...res];
+    }
+    
+    grid[row][col] = original;
+    visited.delete(key);
+    return null;
+  };
+
+  [...words].sort((a, b) => b.length - a.length).forEach((word, idx) => {
+    const color = WORD_COLORS[idx % WORD_COLORS.length];
+    let placed = false;
+    
+    for (let a = 0; a < 300; a++) {
+      const r = Math.floor(Math.random() * size), c = Math.floor(Math.random() * size);
+      
+      // LEGENDARY mode randomly chooses between Snake placement or any of the 8 linear directions
+      const isSnakeAttempt = (difficulty === 'LEGENDARY' && Math.random() > 0.5);
+      
+      if (isSnakeAttempt) {
+        const path = placeSnake(word, r, c);
+        if (path) { placements.push({ word, path, color }); placed = true; break; }
+      } else {
+        const activeDirections = (difficulty === 'LEGENDARY' || difficulty === 'HARD') 
+          ? DIRECTIONS.HARD 
+          : (DIRECTIONS[difficulty] || DIRECTIONS.NORMAL);
+          
+        const [dr, dc] = activeDirections[Math.floor(Math.random() * activeDirections.length)];
+        if (canPlaceLinear(word, r, c, dr, dc)) {
+          const path = [];
+          for (let i = 0; i < word.length; i++) {
+            grid[r + i * dr][c + i * dc] = word[i];
+            path.push([r + i * dr, c + i * dc]);
+          }
+          placements.push({ word, path, color });
+          placed = true;
+          break;
+        }
+      }
+    }
+  });
+
+  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  grid = grid.map(row => row.map(cell => cell === '' ? letters[Math.floor(Math.random() * 26)] : cell));
+  return { grid, placements };
+};
+
+// --- Main App Component ---
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [view, setView] = useState('landing');
+  const [puzzles, setPuzzles] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  const [currentPuzzle, setCurrentPuzzle] = useState(null);
+  const [selection, setSelection] = useState([]);
+  const [foundWords, setFoundWords] = useState(new Set());
+  const [timer, setTimer] = useState(0);
+  const [isTimerActive, setIsTimerActive] = useState(false);
+  const [showSolutions, setShowSolutions] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  const [creatorConfig, setCreatorConfig] = useState({ title: '', topic: '', words: [], size: 15, difficulty: 'NORMAL', theme: 'playful' });
+  const [isGenerating, setIsGenerating] = useState(false);
+
+  useEffect(() => {
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) await signInWithCustomToken(auth, __initial_auth_token);
+      else await signInAnonymously(auth);
+    };
+    initAuth();
+    return onAuthStateChanged(auth, setUser);
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const q = query(collection(db, 'artifacts', appId, 'users', user.uid, 'puzzles'));
+    return onSnapshot(q, (s) => {
+      setPuzzles(s.docs.map(d => ({ 
+        id: d.id, ...d.data(), 
+        grid: JSON.parse(d.data().grid), 
+        placements: JSON.parse(d.data().placements) 
+      })));
+      setLoading(false);
+    });
+  }, [user]);
+
+  useEffect(() => {
+    let interval;
+    if (isTimerActive) interval = setInterval(() => setTimer(t => t + 1), 1000);
+    return () => clearInterval(interval);
+  }, [isTimerActive]);
+
+  const handleDownload = () => {
+    if (!currentPuzzle) return;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    const size = currentPuzzle.size;
+    const cellSize = 40;
+    const padding = 60;
+    const wordListWidth = 240;
+    
+    canvas.width = (size * cellSize) + padding * 2 + wordListWidth;
+    canvas.height = Math.max((size * cellSize) + padding * 2 + 100, (currentPuzzle.placements.length * 30) + 200);
+    
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    
+    ctx.fillStyle = '#000';
+    ctx.font = 'bold 30px sans-serif';
+    ctx.fillText(currentPuzzle.title, padding, padding);
+    
+    ctx.font = '20px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    
+    currentPuzzle.grid.forEach((row, r) => {
+      row.forEach((char, c) => {
+        const x = padding + c * cellSize + cellSize / 2;
+        const y = padding + 80 + r * cellSize + cellSize / 2;
+        ctx.strokeStyle = '#eee';
+        ctx.strokeRect(padding + c * cellSize, padding + 80 + r * cellSize, cellSize, cellSize);
+        ctx.fillStyle = '#333';
+        ctx.fillText(char, x, y);
+      });
+    });
+    
+    ctx.textAlign = 'left';
+    ctx.font = 'bold 18px sans-serif';
+    ctx.fillText('WORDS TO FIND:', padding + size * cellSize + 40, padding + 80);
+    ctx.font = '14px sans-serif';
+    currentPuzzle.placements.forEach((p, i) => {
+      ctx.fillText(p.word, padding + size * cellSize + 40, padding + 115 + (i * 28));
+    });
+
+    const link = document.createElement('a');
+    link.download = `${currentPuzzle.title.replace(/\s+/g, '_')}_WordSearch.png`;
+    link.href = canvas.toDataURL();
+    link.click();
+  };
+
+  const handleCellClick = (r, c) => {
+    const key = `${r},${c}`;
+    const newSelection = selection.includes(key) ? selection.filter(k => k !== key) : [...selection, key];
+    setSelection(newSelection);
+    
+    const str = newSelection.map(k => { 
+      const [row, col] = k.split(',').map(Number); 
+      return currentPuzzle.grid[row][col]; 
+    }).join('');
+
+    const match = currentPuzzle.placements.find(p => {
+      const rev = p.word.split('').reverse().join('');
+      if (p.word !== str && rev !== str) return false;
+      const pathSet = new Set(p.path.map(([pr, pc]) => `${pr},${pc}`));
+      return newSelection.every(k => pathSet.has(k)) && newSelection.length === p.word.length;
+    });
+
+    if (match && !foundWords.has(match.word)) {
+      const next = new Set(foundWords); 
+      next.add(match.word); 
+      setFoundWords(next); 
+      setSelection([]);
+      if (next.size === currentPuzzle.placements.length) setIsTimerActive(false);
+    }
+  };
+
+  const startPuzzle = (p) => {
+    setCurrentPuzzle(p); setFoundWords(new Set()); setSelection([]); setTimer(0); setIsTimerActive(true); setView('solver');
+  };
+
+  return (
+    <div className={`min-h-screen ${currentPuzzle && view === 'solver' ? THEMES[currentPuzzle.theme].bg : 'bg-slate-50'}`}>
+      <nav className="sticky top-0 z-50 bg-white border-b px-6 py-3 flex justify-between items-center">
+        <div className="flex items-center gap-2 cursor-pointer" onClick={() => setView('landing')}>
+          <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center text-white"><Search size={24} /></div>
+          <span className="text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-indigo-600 to-violet-600">WordFinder AI</span>
+        </div>
+        <div className="flex gap-4">
+          <button onClick={() => setView('dashboard')} className="px-4 py-2 hover:bg-slate-100 rounded-lg flex items-center gap-2"><History size={18}/> Library</button>
+          <button onClick={() => setView('creator')} className="px-4 py-2 bg-indigo-600 text-white rounded-lg flex items-center gap-2"><Plus size={18}/> New</button>
+        </div>
+      </nav>
+
+      <main className="max-w-7xl mx-auto p-6">
+        {view === 'landing' && (
+          <div className="py-20 text-center">
+            <h1 className="text-6xl font-black mb-6">Legendary <span className="text-indigo-600">Word Search</span></h1>
+            <p className="text-xl text-slate-500 max-w-2xl mx-auto mb-10">AI-generated puzzles for true experts. Featuring multi-directional paths, backwards placement, and chaotic snake routes.</p>
+            <div className="flex justify-center gap-4">
+              <button onClick={() => setView('creator')} className="px-8 py-4 bg-indigo-600 text-white rounded-xl font-bold flex items-center gap-2"><Wand2/> Create Now</button>
+              <button onClick={() => setView('dashboard')} className="px-8 py-4 bg-white border rounded-xl font-bold">Browse Portfolio</button>
+            </div>
+          </div>
+        )}
+
+        {view === 'dashboard' && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            {puzzles.map(p => (
+              <div key={p.id} className="bg-white p-6 rounded-2xl shadow-sm border group">
+                <div className="flex justify-between items-start mb-2">
+                  <h3 className="text-xl font-bold">{p.title}</h3>
+                  {p.difficulty === 'LEGENDARY' && <Skull size={20} className="text-red-500" />}
+                </div>
+                <p className="text-slate-400 text-sm mb-4 capitalize">{p.difficulty} • {p.size}x{p.size}</p>
+                <div className="flex gap-2">
+                  <button onClick={() => startPuzzle(p)} className="flex-1 py-2 bg-indigo-600 text-white rounded-lg">Play</button>
+                  <button onClick={() => deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'puzzles', p.id))} className="p-2 border rounded-lg text-slate-300 hover:text-red-500"><Trash2 size={18}/></button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {view === 'creator' && (
+          <div className="max-w-2xl mx-auto space-y-6">
+            <div className="bg-white p-8 rounded-2xl border shadow-sm space-y-6">
+              <h2 className="text-2xl font-bold">Configure Chaos</h2>
+              <input type="text" placeholder="Puzzle Title" className="w-full p-4 border rounded-xl" value={creatorConfig.title} onChange={e => setCreatorConfig({...creatorConfig, title: e.target.value})} />
+              <div className="flex gap-2">
+                <input type="text" placeholder="AI Topic (e.g. Cyberpunk)" className="flex-1 p-4 border rounded-xl" value={creatorConfig.topic} onChange={e => setCreatorConfig({...creatorConfig, topic: e.target.value})} />
+                <button onClick={async () => { setIsGenerating(true); setCreatorConfig({...creatorConfig, words: await generateGeminiWords(creatorConfig.topic)}); setIsGenerating(false); }} className="px-6 bg-slate-900 text-white rounded-xl">{isGenerating ? '...' : 'AI'}</button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {creatorConfig.words.map((w, i) => (
+                  <span key={i} className="px-3 py-1 bg-indigo-50 text-indigo-700 rounded-full text-sm font-bold flex items-center gap-2">{w} <X size={14} className="cursor-pointer" onClick={() => setCreatorConfig({...creatorConfig, words: creatorConfig.words.filter((_, idx) => idx !== i)})}/></span>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-4">
+                <select className="p-4 border rounded-xl" value={creatorConfig.size} onChange={e => setCreatorConfig({...creatorConfig, size: parseInt(e.target.value)})}>
+                  <option value={10}>10x10</option><option value={15}>15x15</option><option value={20}>20x20</option>
+                </select>
+                <select className={`p-4 border rounded-xl font-bold ${creatorConfig.difficulty === 'LEGENDARY' ? 'text-red-600 border-red-200 bg-red-50' : ''}`} value={creatorConfig.difficulty} onChange={e => setCreatorConfig({...creatorConfig, difficulty: e.target.value})}>
+                  <option value="EASY">Easy</option>
+                  <option value="NORMAL">Normal</option>
+                  <option value="HARD">Hard (All Dirs)</option>
+                  <option value="LEGENDARY">LEGENDARY (Snake + All Dirs)</option>
+                </select>
+              </div>
+              <button onClick={async () => {
+                const { grid, placements } = placeWords(creatorConfig.words, creatorConfig.size, creatorConfig.difficulty);
+                const data = { ...creatorConfig, grid: JSON.stringify(grid), placements: JSON.stringify(placements), createdAt: serverTimestamp(), userId: user.uid };
+                const dr = await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'puzzles'), data);
+                startPuzzle({ id: dr.id, ...creatorConfig, grid, placements });
+              }} className="w-full py-4 bg-indigo-600 text-white rounded-xl font-bold text-lg">Generate Puzzle</button>
+            </div>
+          </div>
+        )}
+
+        {view === 'solver' && currentPuzzle && (
+          <div className="flex flex-col lg:flex-row gap-8 justify-center items-start">
+            <div className={`w-full lg:w-80 p-6 rounded-2xl ${THEMES[currentPuzzle.theme].sidebar}`}>
+              <div className="flex justify-between items-center mb-6">
+                <h2 className="text-xl font-bold uppercase tracking-tight text-slate-400">Word List</h2>
+                <div className="font-mono bg-slate-100 px-2 py-1 rounded text-sm">{Math.floor(timer/60)}:{(timer%60).toString().padStart(2,'0')}</div>
+              </div>
+              <div className="grid grid-cols-2 lg:grid-cols-1 gap-2">
+                {currentPuzzle.placements.map((p, i) => (
+                  <div key={i} className={`p-2 rounded-lg text-sm font-bold flex items-center gap-2 ${foundWords.has(p.word) ? 'bg-green-100 text-green-700 line-through opacity-50' : 'bg-slate-50'}`}>
+                    <div className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{backgroundColor: p.color}} /> 
+                    <span className="truncate">{p.word}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-6 pt-6 border-t space-y-2">
+                <button onClick={handleDownload} className="w-full py-2 bg-indigo-600 text-white rounded-lg flex items-center justify-center gap-2 font-bold"><Download size={16}/> Download Image</button>
+                <button onClick={() => startPuzzle(currentPuzzle)} className="w-full py-2 border rounded-lg flex items-center justify-center gap-2 text-sm"><RotateCcw size={16}/> Reset Progress</button>
+                <button onClick={() => setAdvancedOpen(!advancedOpen)} className="w-full text-[10px] text-slate-300 uppercase font-bold py-2">Debugger</button>
+                {advancedOpen && (
+                  <div className="p-3 bg-red-50 rounded-lg border border-red-100 space-y-2">
+                    <button onDoubleClick={() => { setShowSolutions(!showSolutions); setIsTimerActive(false); }} className="w-full py-1 bg-white text-red-500 text-[11px] font-bold border rounded">Reveal All (Dbl Click)</button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 flex flex-col items-center">
+              <div className="flex items-center gap-3 mb-6">
+                {currentPuzzle.difficulty === 'LEGENDARY' && <Skull size={32} className="text-red-600 animate-pulse" />}
+                <h2 className="text-3xl font-black uppercase tracking-widest">{currentPuzzle.title}</h2>
+              </div>
+              <div className="grid bg-white p-4 rounded-3xl shadow-2xl border-8 border-indigo-600" style={{ gridTemplateColumns: `repeat(${currentPuzzle.size}, 1fr)`, gap: '4px' }}>
+                {currentPuzzle.grid.map((row, r) => row.map((char, c) => {
+                  const key = `${r},${c}`;
+                  const isSel = selection.includes(key);
+                  const foundMatches = currentPuzzle.placements.filter(p => foundWords.has(p.word) && p.path.some(([pr, pc]) => pr === r && pc === c));
+                  const isSol = showSolutions && currentPuzzle.placements.some(p => p.path.some(([pr, pc]) => pr === r && pc === c));
+                  
+                  let bg = isSel ? '#4f46e5' : 'transparent';
+                  let txt = isSel ? 'white' : 'inherit';
+                  if (!isSel && foundMatches.length > 0) {
+                    txt = 'white';
+                    if (foundMatches.length === 1) bg = foundMatches[0].color;
+                    else bg = `linear-gradient(45deg, ${foundMatches.map((p, i) => `${p.color} ${(i/foundMatches.length)*100}%, ${p.color} ${((i+1)/foundMatches.length)*100}%`).join(',')})`;
+                  }
+
+                  return (
+                    <button 
+                      key={key} 
+                      onMouseDown={() => handleCellClick(r, c)} 
+                      style={{ background: bg, color: txt, border: isSol && !foundMatches.length ? '2px dashed #f87171' : '' }} 
+                      className={`w-8 h-8 md:w-10 md:h-10 flex items-center justify-center font-bold text-lg rounded-md transition-all select-none ${!isSel && !foundMatches.length ? 'hover:bg-slate-100 active:scale-90' : ''}`}
+                    >
+                      {char}
+                    </button>
+                  );
+                }))}
+              </div>
+              <p className="mt-6 text-slate-400 text-sm font-medium">Difficulty: <span className={currentPuzzle.difficulty === 'LEGENDARY' ? 'text-red-500 font-bold' : ''}>{currentPuzzle.difficulty}</span></p>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
